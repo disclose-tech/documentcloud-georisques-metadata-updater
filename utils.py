@@ -442,9 +442,23 @@ def keep(data, target, keys):
             target.pop(key, None)
 
 
-# Marks a document this add-on made private because Géorisques blanked its installation. When the
-# name returns, only marked documents go public again: one made private by hand stays private
-WITHDRAWN_KEY = "installation_identity_withdrawn"
+# Shown as the name of an installation whose name isn't published: blanked by Géorisques, or a person's
+# name on a site Géorisques no longer lists. Kept identical in the scraper
+WITHHELD_NAME = "Exploitant non diffusé"
+
+# What Géorisques erases when it blanks an installation; the département and the rest stay
+IDENTITY_KEYS = (
+    "installation_name",
+    "installation_address",
+    POSTAL_KEY,
+    INSEE_KEY,
+    MUNICIPALITY_KEY,
+    "installation_siret",
+)
+
+# Marks the documents of a blanked installation a reviewer found to be a firm: they keep their stored
+# name and place
+KEPT_KEY = "installation_identity_kept"
 
 # The date (YYYY-MM-DD) a run first found the installation's Géorisques page gone
 REMOVED_KEY = "source_page_removed"
@@ -465,7 +479,7 @@ MANAGED_KEYS = set(INSTALLATION_FIELD_MAP.values()) | {
     "installation_nomenclature_sections",
     "installation_address",
     DEPARTMENTS_KEY,
-    WITHDRAWN_KEY,
+    KEPT_KEY,
     REMOVED_KEY,
 }
 
@@ -516,9 +530,9 @@ PUT_FIELDS = [
 ]
 
 
-def put_item(document, data, description=None, title=None, access=None):
-    """One bulk PUT entry: the document's writable fields with ``data`` (and ``description``, ``title``,
-    ``access``) replaced."""
+def put_item(document, data, description=None, title=None):
+    """One bulk PUT entry: the document's writable fields with ``data`` (and ``description``, ``title``)
+    replaced."""
     item = {"id": document.id}
     item |= {field: getattr(document, field) for field in PUT_FIELDS if hasattr(document, field)}
     item["data"] = data
@@ -526,8 +540,6 @@ def put_item(document, data, description=None, title=None, access=None):
         item["description"] = description
     if title is not None:
         item["title"] = title
-    if access is not None:
-        item["access"] = access
     return item
 
 

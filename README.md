@@ -13,5 +13,7 @@ When an installation has no INSEE code, the Add-On geocodes the installation's c
 data.geopf.fr, as the scraper does, and derives `departments` from the code; a renamed
 installation's description (`<raison sociale> (<AIOT>)`) follows the new name.
 
-A document whose installation Géorisques has blanked (no name, no place) is made private, and
-public again once the name returns; a document made private by hand stays private.
+A document whose installation Géorisques has blanked (no name, no place) stays public: its
+description becomes `Exploitant non diffusé (<AIOT>)` and its name and place keys are removed, as
+Géorisques shows it. A reviewer can keep a firm's identity: its documents carry
+`installation_identity_kept` and keep their stored name and place. 

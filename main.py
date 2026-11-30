@@ -10,14 +10,16 @@ import ftfy
 from utils import (
     BULK_LIMIT,
     DEPARTMENTS_KEY,
+    IDENTITY_KEYS,
     INSEE_KEY,
+    KEPT_KEY,
     MANAGED_KEYS,
     MAX_BLANKED_PERCENT,
     MUNICIPALITY_KEY,
     POSTAL_KEY,
     REMOVED_KEY,
     REQUIRED_FIELDS,
-    WITHDRAWN_KEY,
+    WITHHELD_NAME,
     InseeGeocoder,
     build_installation_data,
     build_title,
@@ -73,6 +75,9 @@ class GeorisquesMetadataUpdater(AddOn):
     def log_changes(self, document, changes):
         logger.info(f"[dry-run] {self.doc_label(document)}: {len(changes)} field(s) to update:")
         for key, (old, new) in changes.items():
+            # The run's log is public: don't print names and places
+            if key in IDENTITY_KEYS or key == "description":
+                old, new = "<masked>", None if new is None else "<masked>"
             if new is None:
                 logger.info(f"[dry-run]     {key}: {old!r} -> deleted")
             else:
@@ -83,8 +88,8 @@ class GeorisquesMetadataUpdater(AddOn):
         differ from Géorisques.
 
         A document with no AIOT code is left untouched, and one Géorisques no longer lists is marked
-        removed (see mark_removed). One whose installation Géorisques has blanked goes private (see
-        withdrawn_access).
+        removed (see mark_removed). One whose installation Géorisques has blanked shows WITHHELD_NAME as its name,
+        unless a reviewer kept its identity (see apply_kept_identity).
         """
         data = document.data or {}
         code_aiot = first_value(data.get("installation_aiot_code"))
@@ -95,18 +100,29 @@ class GeorisquesMetadataUpdater(AddOn):
             self.mark_removed(document, data, code_aiot)
             return
         target = build_installation_data(code_aiot, self.df_installations, self.rubriques_by_aiot)
+        blanked = not target.get("installation_name")
+        if blanked and self.read_looks_broken:
+            # Too many installations came back without a name: a blanked one's documents wait for a sound read
+            self.counts["blanked, left as is (read looks broken)"] += 1
+            return
+        # Géorisques just withheld the name: the email gets the stored name and place before we remove them
+        newly_blanked = blanked and code_aiot not in self.kept and bool(first_value(data.get("installation_name")))
 
+        self.apply_kept_identity(code_aiot, data, target)
         self.complete_place(code_aiot, data, target)
-        access = self.withdrawn_access(document, data, target)
         new_data, changes = updated_data(data, target)
-        if access:
-            changes["access"] = (document.access, access)
         description = None
-        name = target.get("installation_name", "")
-        # The scraper's description, shown as the folder name: it follows a renamed installation
+        # The description is the folder's name on the site, "<name> (<AIOT>)" as the scraper writes it
+        name = first_value(target.get("installation_name"))
         stored_description = getattr(document, "description", None)
-        if name and stored_description != f"{name} ({code_aiot})":
-            description = f"{name} ({code_aiot})"
+        if name:
+            # Géorisques' current name, or the stored name of a blanked firm a reviewer kept
+            expected_description = f"{name} ({code_aiot})"
+        else:
+            # Géorisques withholds the name, and no reviewer kept one
+            expected_description = f"{WITHHELD_NAME} ({code_aiot})"
+        if stored_description != expected_description:
+            description = expected_description
             changes["description"] = (stored_description, description)
         title = None
         filename = self.repaired_filename(data)
@@ -120,11 +136,39 @@ class GeorisquesMetadataUpdater(AddOn):
         if not changes:
             self.counts["unchanged"] += 1
             return
-        self.queue(document, new_data or data, changes, description, title, access)
+        if self.queue(document, new_data or data, changes, description, title) and newly_blanked:
+            self.add_to_report(self.newly_blanked, document, data, code_aiot)
+
+    def apply_kept_identity(self, code_aiot, data, target):
+        """Put the stored name and place of a blanked installation a reviewer kept, and the flag, in ``target``.
+
+        Without them the update would delete the document's name and place, as Géorisques withholds them.
+        """
+        kept = None if target.get("installation_name") else self.kept.get(code_aiot)
+        if kept:
+            # A new upload of the installation gets them too, so its folder keeps one name
+            target.update(kept)
+            target[KEPT_KEY] = "true"
+        else:
+            keep(data, target, (KEPT_KEY,))
+
+    def load_kept_identities(self):
+        """The stored name and place of each blanked installation a reviewer kept, by AIOT code."""
+        kept = {}
+        documents = self.client.documents.search(
+            f"+project:{self.project} +data_{KEPT_KEY}:true", per_page=PER_PAGE
+        )
+        for document in documents:
+            data = document.data or {}
+            code_aiot = first_value(data.get("installation_aiot_code"))
+            if code_aiot and code_aiot not in kept and first_value(data.get("installation_name")):
+                kept[code_aiot] = {key: data[key] for key in IDENTITY_KEYS if key in data}
+        logger.info(f"{len(kept)} blanked installation(s) keep their name ({KEPT_KEY}).")
+        return kept
 
     def mark_removed(self, document, data, code_aiot):
         """A document whose installation Géorisques no longer lists keeps its stored values; the first time,
-        it's marked removed with the run's date, logged once per installation at the end of the run."""
+        it's marked removed with the run's date, and reported at the end of the run."""
         self.counts["installation removed from Géorisques"] += 1
         target = {}
         keep(data, target, MANAGED_KEYS)
@@ -133,9 +177,16 @@ class GeorisquesMetadataUpdater(AddOn):
         if not changes:
             return
         if self.queue(document, new_data, changes):
-            self.newly_removed.add((code_aiot, first_value(data.get("installation_name"))))
+            self.add_to_report(self.newly_removed, document, data, code_aiot)
 
-    def queue(self, document, data, changes, description=None, title=None, access=None):
+    def add_to_report(self, report, document, data, code_aiot):
+        """List a document in an email section, under its installation's stored name and place."""
+        entry = report.setdefault(code_aiot, {key: first_value(data.get(key)) for key in IDENTITY_KEYS})
+        entry.setdefault("documents", []).append(
+            (document.title, f"https://www.documentcloud.org/documents/{document.id}-{document.slug}/")
+        )
+
+    def queue(self, document, data, changes, description=None, title=None):
         """Count a document's changes and queue its write (only logged in a dry run). False when it can't
         be sent."""
         # The PUT carries `access`, which DocumentCloud refuses while a document processes, even unchanged:
@@ -151,59 +202,16 @@ class GeorisquesMetadataUpdater(AddOn):
             return False
 
         self.counts["changed"] += 1
-        if access:
-            self.counts["made private (blanked)" if access == "private" else "made public (name back)"] += 1
         for key, (_old, new) in changes.items():
             self.key_counts[f"{key} {'deleted' if new is None else 'set'}"] += 1
         if self.dry_run:
             self.log_changes(document, changes)
             return True
 
-        self.batch.append(put_item(document, data, description, title, access))
+        self.batch.append(put_item(document, data, description, title))
         if len(self.batch) >= BULK_LIMIT:
             self.flush()
         return True
-
-    def withdrawn_access(self, document, data, target):
-        """The document's new access when Géorisques blanked its installation or gave the name back, else None.
-
-        Sets the withdrawn marker in ``target`` along with it, and removes it once the document is public
-        again. A document made private by hand carries no marker, so it is never made public.
-        """
-        # The marker stays as stored unless a case below changes it
-        keep(data, target, (WITHDRAWN_KEY,))
-
-        # Blanked: a public document goes private and is marked withdrawn; any other is left alone
-        if not target.get("installation_name"):
-            if document.access != "public":
-                return None
-            access = "private"
-            target[WITHDRAWN_KEY] = "true"
-        # Named again after withdrawal
-        elif WITHDRAWN_KEY in data:
-            if document.access == "private":
-                # Back to public, marker kept until the next run: DocumentCloud makes a document public
-                # in a background task, and one that stalls would leave it private and unmarked
-                access = "public"
-            else:
-                # Already public (our switch finished, or a hand change): only the marker goes
-                target.pop(WITHDRAWN_KEY)
-                return None
-        # Named, no marker: a normal document, or one made private by hand, which stays private
-        else:
-            return None
-
-        # The change waits for a later run, marker as stored, when the read looks broken or the document
-        # isn't success
-        if self.access_paused:
-            reason = "paused (too many blanked)"
-        elif getattr(document, "status", None) != "success":
-            reason = "pending (not success)"
-        else:
-            return access
-        keep(data, target, (WITHDRAWN_KEY,))
-        self.counts[f"{access} {reason}"] += 1
-        return None
 
     def repaired_filename(self, data):
         """Géorisques's name for the document's file when the stored one lost characters to "?", else None."""
@@ -233,7 +241,9 @@ class GeorisquesMetadataUpdater(AddOn):
 
     def complete_place(self, code_aiot, data, target):
         """Add to ``target`` what the scraper derives from Géorisques: a geocoded INSEE code and the département."""
-        if INSEE_KEY not in target:
+        # Only a named installation is geocoded: a blanked one's place is withheld on purpose, so its stored
+        # INSEE code isn't kept either (its département is)
+        if INSEE_KEY not in target and target.get("installation_name"):
             self.resolve_insee_code(code_aiot, data, target)
         code_insee = first_value(target.get(INSEE_KEY))
         if code_insee:
@@ -301,6 +311,48 @@ class GeorisquesMetadataUpdater(AddOn):
             )
             sys.exit(1)
 
+    def send_report(self):
+        """Email the run's newly removed and newly blanked installations."""
+        if not (self.newly_removed or self.newly_blanked):
+            return
+        subject = (
+            f"Géorisques: {len(self.newly_removed)} site(s) no longer listed, "
+            f"{len(self.newly_blanked)} newly blanked, {self.today}"
+        )
+        if self.dry_run:
+            logger.info(f"[dry-run] Email not sent: {subject}")
+            return
+        try:
+            self.send_mail(subject, self.report_text())
+        except Exception:
+            logger.warning(
+                f"Email not sent ({subject}); newly blanked: {', '.join(sorted(self.newly_blanked)) or 'none'}.",
+                exc_info=True,
+            )
+
+    def report_text(self):
+        sections = (
+            (self.newly_removed, f"No longer listed on Géorisques, tagged {REMOVED_KEY} = {self.today}:"),
+            (self.newly_blanked, (f'Newly blanked by Géorisques, now shown as "{WITHHELD_NAME}" (the stored identity '
+                                  "below is kept nowhere else):")),
+        )
+        lines = []
+        for report, heading in sections:
+            if not report:
+                continue
+            lines += [heading, ""]
+            for code_aiot, entry in sorted(report.items()):
+                lines.append(f"AIOT {code_aiot}: {entry['installation_name'] or '(no stored name)'}")
+                place = " ".join(filter(None, (entry[POSTAL_KEY], entry[MUNICIPALITY_KEY])))
+                for value in (entry["installation_address"], place, entry["installation_siret"]):
+                    if value:
+                        lines.append(f"  {value}")
+                lines += [f"  - {title}: {link}" for title, link in entry["documents"]]
+                lines.append("")
+        if self.newly_removed:
+            lines.append(f'DocumentCloud search: +project:{self.project} +data_{REMOVED_KEY}:"{self.today}"')
+        return "\n".join(lines)
+
     def main(self):
         """The main add-on functionality goes here."""
 
@@ -326,7 +378,8 @@ class GeorisquesMetadataUpdater(AddOn):
         self.batch = []
         self.geocoder = InseeGeocoder()
         self.unresolved = Counter()
-        self.newly_removed = set()
+        self.newly_removed = {}
+        self.newly_blanked = {}
 
         if self.dry_run:
             logger.info("Running in DRY-RUN mode: no document will be modified.")
@@ -339,13 +392,14 @@ class GeorisquesMetadataUpdater(AddOn):
         )
         blanked = count_blanked(self.df_installations)
         installations = self.df_installations.index.nunique()
-        self.access_paused = blanked * 100 > MAX_BLANKED_PERCENT * installations
+        self.read_looks_broken = blanked * 100 > MAX_BLANKED_PERCENT * installations
         logger.info(f"Géorisques shows {blanked} of {installations} installations with no name (blanked).")
-        if self.access_paused:
+        if self.read_looks_broken:
             logger.error(
                 f"Over {MAX_BLANKED_PERCENT} % of installations have no name, more than any real blanking: "
-                "a broken read? No document's access changes this run, and the run ends failed."
+                "a broken read? Blanked installations' documents are left as they are, and the run ends failed."
             )
+        self.kept = self.load_kept_identities()
 
         try:
             # Sorted by id so the cursor is stable while the run writes
@@ -367,8 +421,6 @@ class GeorisquesMetadataUpdater(AddOn):
                     )
             self.flush()
         finally:
-            # Always report the totals, whatever ended the run: natural completion,
-            # the max_documents cap, the time limit (sys.exit), or the give-up abort.
             written = "would be written" if self.dry_run else f"{self.saved_count} written"
             logger.info(
                 f"Run finished. Read {self.read_count} documents: {dict(self.counts) or 'none'}; "
@@ -376,10 +428,11 @@ class GeorisquesMetadataUpdater(AddOn):
             )
             if self.key_counts:
                 logger.info(f"Changes by key: {dict(sorted(self.key_counts.items()))}")
-            if self.newly_removed:
-                logger.info(f"Newly removed from Géorisques: {len(self.newly_removed)} installation(s).")
-            for code_aiot, name in sorted(self.newly_removed, key=str):
-                logger.info(f"AIOT {code_aiot}: {name or '(no stored name)'}")
+            for label, report in (("removed from", self.newly_removed), ("blanked by", self.newly_blanked)):
+                if report:
+                    codes = ", ".join(sorted(report))
+                    logger.info(f"Newly {label} Géorisques: {len(report)} installation(s): {codes}.")
+            self.send_report()
             logger.info(f"Geocoder: {dict(self.geocoder.stats) or 'no lookup'}.")
             if self.unresolved:
                 logger.info(f"Unresolved INSEE codes: {sum(self.unresolved.values())} document(s).")
@@ -388,7 +441,7 @@ class GeorisquesMetadataUpdater(AddOn):
                     f"AIOT {code_aiot}: no INSEE code for {postal} {commune} ({reason}): "
                     f"{count} document(s), {kept}."
                 )
-        if self.access_paused:
+        if self.read_looks_broken:
             sys.exit(1)
 
 
