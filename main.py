@@ -109,7 +109,7 @@ class GeorisquesMetadataUpdater(AddOn):
         newly_blanked = blanked and code_aiot not in self.kept and bool(first_value(data.get("installation_name")))
 
         self.apply_kept_identity(code_aiot, data, target)
-        self.complete_place(code_aiot, data, target)
+        self.complete_place(code_aiot, data, target, blanked)
         new_data, changes = updated_data(data, target)
         description = None
         # The description is the folder's name on the site, "<name> (<AIOT>)" as the scraper writes it
@@ -239,12 +239,15 @@ class GeorisquesMetadataUpdater(AddOn):
             return None
         return build_title(doc_type, filename)
 
-    def complete_place(self, code_aiot, data, target):
+    def complete_place(self, code_aiot, data, target, blanked):
         """Add to ``target`` what the scraper derives from Géorisques: a geocoded INSEE code and the département."""
-        # Only a named installation is geocoded: a blanked one's place is withheld on purpose, so its stored
-        # INSEE code isn't kept either (its département is)
-        if INSEE_KEY not in target and target.get("installation_name"):
-            self.resolve_insee_code(code_aiot, data, target)
+        # Only an installation Géorisques names is geocoded: a blanked one's place is withheld (its département
+        # stays), or is a reviewer's, final as given
+        if INSEE_KEY not in target:
+            if not blanked:
+                self.resolve_insee_code(code_aiot, data, target)
+            elif code_aiot in self.kept:
+                self.kept_without_insee.add(code_aiot)
         code_insee = first_value(target.get(INSEE_KEY))
         if code_insee:
             target[DEPARTMENTS_KEY] = department_of(code_insee)
@@ -344,6 +347,8 @@ class GeorisquesMetadataUpdater(AddOn):
             for code_aiot, entry in sorted(report.items()):
                 lines.append(f"AIOT {code_aiot}: {entry['installation_name'] or '(no stored name)'}")
                 place = " ".join(filter(None, (entry[POSTAL_KEY], entry[MUNICIPALITY_KEY])))
+                insee = entry[INSEE_KEY] and f"INSEE {entry[INSEE_KEY]}"
+                place = ", ".join(filter(None, (place, insee)))
                 for value in (entry["installation_address"], place, entry["installation_siret"]):
                     if value:
                         lines.append(f"  {value}")
@@ -378,6 +383,7 @@ class GeorisquesMetadataUpdater(AddOn):
         self.batch = []
         self.geocoder = InseeGeocoder()
         self.unresolved = Counter()
+        self.kept_without_insee = set()
         self.newly_removed = {}
         self.newly_blanked = {}
 
@@ -440,6 +446,11 @@ class GeorisquesMetadataUpdater(AddOn):
                 logger.warning(
                     f"AIOT {code_aiot}: no INSEE code for {postal} {commune} ({reason}): "
                     f"{count} document(s), {kept}."
+                )
+            if self.kept_without_insee:
+                logger.warning(
+                    f"{len(self.kept_without_insee)} kept installation(s) have no INSEE code (rerun review.py keep "
+                    f"with the whole identity): {', '.join(sorted(self.kept_without_insee))}."
                 )
         if self.read_looks_broken:
             sys.exit(1)
