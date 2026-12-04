@@ -319,7 +319,7 @@ class GeorisquesMetadataUpdater(AddOn):
         if not (self.newly_removed or self.newly_blanked):
             return
         subject = (
-            f"Géorisques: {len(self.newly_removed)} site(s) no longer listed, "
+            f"Géorisques Updater: {len(self.newly_removed)} site(s) no longer listed, "
             f"{len(self.newly_blanked)} newly blanked, {self.today}"
         )
         if self.dry_run:
